@@ -13,6 +13,11 @@
  * else is touched.
  */
 #define _GNU_SOURCE
+/* openat and openat64 are each defined below under their own name. A
+ * build that asks for 64-bit offsets and time (a 32-bit target) would
+ * otherwise rename openat to openat64 and define one symbol twice. */
+#undef _TIME_BITS
+#undef _FILE_OFFSET_BITS
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
