@@ -72,6 +72,11 @@ void super_sync_end(super_t *sv)
     }
 }
 
+int super_same_start(const svc_t *s, pid_t pid, double started)
+{
+    return s && s->state == SVC_RUNNING && s->pid == pid && s->started == started;
+}
+
 int super_running(const super_t *sv)
 {
     int n = 0;

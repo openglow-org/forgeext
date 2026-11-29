@@ -195,6 +195,12 @@ int super_quarantine(super_t *sv, const char *id, const char *why);
  * on under a quarantine. -1 when the table is full. */
 int super_take_aside(super_t *sv, const char *id, unsigned long long lifts, const char *reason);
 
+/* Whether s is running the start that had this pid and began at this
+ * time: a judgment made of one start (the storage measurement's) applies
+ * to that start alone, never to one started since, even under the same
+ * pid. 0 for no service. */
+int super_same_start(const svc_t *s, pid_t pid, double started);
+
 int super_running(const super_t *sv);
 const char *super_state_name(svc_state_t s);
 

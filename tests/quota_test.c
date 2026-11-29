@@ -22,12 +22,17 @@
  * one file more does not. quota_open_bytes() over this process's own
  * descriptors and mappings: a file unlinked while it is held open is
  * counted, once however many times it is open, and a file that has its
- * name, one unlinked outside the tree, and one closed are not; one
+ * name, one unlinked outside the tree, and one closed are not; read for
+ * a group, a process in another group holds nothing for it; one
  * unlinked and kept mapped with its descriptor closed is counted as
  * root, once when it is open and mapped both, and is a measurement that
  * did not complete where the kernel refuses the look at it (unprivileged);
  * as many such mappings as the bound (QUOTA_OPEN_MAX) are measured, and
- * one more is a measurement that did not complete (root).
+ * one more is a measurement that did not complete (root). Every line of
+ * the mappings counts against the bounds on the lines (QUOTA_MAPS_MAX)
+ * and on the bytes (QUOTA_MAPS_BYTES) read, whatever it names: past
+ * either, the measurement does not complete (root: the case needs no
+ * privilege, and runs in one of the two runs).
  *
  * The walk's readdir and fstatat are stand-ins defined here, so that a
  * case can fail a listing, or remove or move an entry, at the moment the
@@ -47,6 +52,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* The names the headers give readdir and fstatat, and so the names these
@@ -472,23 +478,39 @@ int main(void)
             if (write(outside, block, sizeof(block)) != (ssize_t)sizeof(block))
                 break;
         why[0] = '\0';
-        long long held = quota_open_bytes(root, &self, 1, why, sizeof(why));
+        long long held = quota_open_bytes(root, &self, 1, NULL, why, sizeof(why));
         CHECK(unlinked && wrote == 4LL << 20 && again >= 0 && named >= 0,
               "the open files were made: unlinked %d, %lld bytes written, open twice %d, named %d", unlinked, wrote,
               again >= 0, named >= 0);
         CHECK(held >= (4LL << 20) + 64 * 1024 && held < (4LL << 20) + 128 * 1024,
               "4 MiB unlinked and held open, and 64 KiB held open twice, read as %lld (named and outside files not "
               "counted would be 4 MiB plus 64 KiB): %s", held, why);
+        /* Read for a group: a process in it is counted as above, and one
+         * in another group holds nothing for it (a pid the group gave up
+         * and another process took). */
+        {
+            char own[300] = "";
+            FILE *cg = fopen("/proc/self/cgroup", "re");
+            if (cg && fgets(own, sizeof(own), cg))
+                own[strcspn(own, "\n")] = '\0';
+            if (cg)
+                fclose(cg);
+            why[0] = '\0';
+            long long mine = strncmp(own, "0::", 3) == 0 ? quota_open_bytes(root, &self, 1, own + 3, why, sizeof(why)) : -2;
+            long long theirs = quota_open_bytes(root, &self, 1, "/not-its-group", why, sizeof(why));
+            CHECK(mine == held && theirs == 0,
+                  "read for its own group (%s) as %lld, and for another as %lld, not 0: %s", own, mine, theirs, why);
+        }
         close(gone);
         close(twice);
         close(again);
         close(named);
         close(outside);
         why[0] = '\0';
-        long long closed = quota_open_bytes(root, &self, 1, why, sizeof(why));
+        long long closed = quota_open_bytes(root, &self, 1, NULL, why, sizeof(why));
         CHECK(closed == 0, "closed, nothing is held: %lld: %s", closed, why);
         pid_t none = 2000000000;
-        long long absent = quota_open_bytes(root, &none, 1, why, sizeof(why));
+        long long absent = quota_open_bytes(root, &none, 1, NULL, why, sizeof(why));
         CHECK(absent == 0, "a process that is gone holds nothing: %lld: %s", absent, why);
     }
 
@@ -512,11 +534,11 @@ int main(void)
         int made = map != MAP_FAILED && unlink(p) == 0;
         CHECK(made && wrote == 4LL << 20, "the mapped file was made: %d, %lld bytes written", made, wrote);
         why[0] = '\0';
-        long long both = quota_open_bytes(root, &self, 1, why, sizeof(why));
+        long long both = quota_open_bytes(root, &self, 1, NULL, why, sizeof(why));
         if (fd >= 0)
             close(fd);
         why[0] = '\0';
-        long long held = quota_open_bytes(root, &self, 1, why, sizeof(why));
+        long long held = quota_open_bytes(root, &self, 1, NULL, why, sizeof(why));
         if (root_user) {
             CHECK(both >= (4LL << 20) && both < (4LL << 20) + 64 * 1024,
                   "4 MiB unlinked, held open and mapped both, read once as %lld: %s", both, why);
@@ -530,7 +552,7 @@ int main(void)
         if (map != MAP_FAILED)
             munmap(map, 4096);
         why[0] = '\0';
-        long long unmapped = quota_open_bytes(root, &self, 1, why, sizeof(why));
+        long long unmapped = quota_open_bytes(root, &self, 1, NULL, why, sizeof(why));
         CHECK(unmapped == 0, "unmapped, nothing is held: %lld: %s", unmapped, why);
     }
 
@@ -557,24 +579,103 @@ int main(void)
             made++;
         }
         why[0] = '\0';
-        long long over = quota_open_bytes(root, &self, 1, why, sizeof(why));
+        long long over = quota_open_bytes(root, &self, 1, NULL, why, sizeof(why));
         CHECK(made == QUOTA_OPEN_MAX + 1 && over == -1 && strstr(why, "more than"),
               "%d one-page files unlinked and mapped (made %d) read as %lld, not -1 in words that say there are too "
               "many: %s", QUOTA_OPEN_MAX + 1, made, over, why);
         if (made == QUOTA_OPEN_MAX + 1)
             munmap(maps[made - 1], 4096);
         why[0] = '\0';
-        long long at_bound = quota_open_bytes(root, &self, 1, why, sizeof(why));
+        long long at_bound = quota_open_bytes(root, &self, 1, NULL, why, sizeof(why));
         CHECK(at_bound >= (long long)QUOTA_OPEN_MAX * 512 && !why[0],
               "%d one-page files unlinked and mapped read as %lld: %s", QUOTA_OPEN_MAX, at_bound, why);
         for (int i = 0; i < made - 1; i++)
             munmap(maps[i], 4096);
         free(maps);
         why[0] = '\0';
-        long long none = quota_open_bytes(root, &self, 1, why, sizeof(why));
+        long long none = quota_open_bytes(root, &self, 1, NULL, why, sizeof(why));
         CHECK(none == 0, "all unmapped, nothing is held: %lld: %s", none, why);
     } else {
         printf("(unprivileged: the bound on the mappings is not checked)\n");
+    }
+
+    /* Every line of the mappings is read before anything looks at what
+     * it names, so every line is counted, whatever it names: a named file
+     * outside the data directory, mapped over and over, matches nothing
+     * and still costs its lines. One process's 40000 mappings are
+     * measured; that process and a child of it, 80000 lines in all, are a
+     * measurement that did not complete, in words that name the bound.
+     * Then the bytes: 6000 mappings of a file whose name is just over 2800
+     * bytes long make some 17 MiB to read, past the bound on the bytes,
+     * where the lines are well inside theirs. It needs no privilege, and
+     * runs in the root run alone, beside the bound on the looks. */
+    if (geteuid() == 0) {
+        enum { MANY = 40000, LONG_ONES = 6000 };
+        pid_t two[2] = { getpid(), -1 };
+        void **maps = calloc(MANY, sizeof(*maps));
+        int made = 0, sync[2] = { -1, -1 };
+        snprintf(p, sizeof(p), "%s/named", root);
+        fill(p, 4096);
+        int fd = open(p, O_RDONLY);
+        for (int i = 0; maps && fd >= 0 && i < MANY; i++) {
+            maps[i] = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+            if (maps[i] == MAP_FAILED)
+                break;
+            made++;
+        }
+        if (fd >= 0)
+            close(fd);
+        why[0] = '\0';
+        long long one = quota_open_bytes(root, two, 1, NULL, why, sizeof(why));
+        CHECK(made == MANY && one == 0 && !why[0],
+              "%d mappings of a named file (made %d) in one process are measured, as nothing: %lld: %s", MANY, made,
+              one, why);
+        if (pipe(sync) == 0 && (two[1] = fork()) == 0) {
+            char c;
+            close(sync[1]);
+            if (read(sync[0], &c, 1)) { }               /* until the parent is done with it */
+            _exit(0);
+        }
+        why[0] = '\0';
+        long long both = two[1] > 0 ? quota_open_bytes(root, two, 2, NULL, why, sizeof(why)) : 0;
+        CHECK(two[1] > 0 && both == -1 && strstr(why, "more than 65536 mappings"),
+              "the same %d mappings in a process and its child read as %lld, not -1 in words that name the bound: %s",
+              MANY, both, why);
+        if (two[1] > 0) {
+            close(sync[1]);
+            waitpid(two[1], NULL, 0);
+        }
+        if (sync[0] >= 0)
+            close(sync[0]);
+        for (int i = 0; i < made; i++)
+            munmap(maps[i], 4096);
+
+        char deep[3200];
+        int len = snprintf(deep, sizeof(deep), "%s", root);
+        while (len < 2800) {
+            len += snprintf(deep + len, sizeof(deep) - (size_t)len, "/%0200d", 0);
+            mkdir(deep, 0700);
+        }
+        snprintf(deep + len, sizeof(deep) - (size_t)len, "/f");
+        fill(deep, 4096);
+        fd = open(deep, O_RDONLY);
+        made = 0;
+        for (int i = 0; maps && fd >= 0 && i < LONG_ONES; i++) {
+            maps[i] = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+            if (maps[i] == MAP_FAILED)
+                break;
+            made++;
+        }
+        if (fd >= 0)
+            close(fd);
+        why[0] = '\0';
+        long long longer = quota_open_bytes(root, two, 1, NULL, why, sizeof(why));
+        CHECK(made == LONG_ONES && longer == -1 && strstr(why, "16 MiB"),
+              "%d mappings of a file named in %d bytes (made %d) read as %lld, not -1 in words that name the bound on "
+              "the bytes: %s", LONG_ONES, len + 2, made, longer, why);
+        for (int i = 0; i < made; i++)
+            munmap(maps[i], 4096);
+        free(maps);
     }
 
     {

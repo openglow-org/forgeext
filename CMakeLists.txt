@@ -67,3 +67,9 @@ endforeach()
 add_library(race_hook MODULE tests/race_hook.c)
 set_target_properties(race_hook PROPERTIES PREFIX "")
 target_link_libraries(race_hook ${CMAKE_DL_LIBS})
+
+# run_test's hook for a storage measurement held long: preloaded into the
+# host it starts, never into anything the image carries.
+add_library(hold_hook MODULE tests/hold_hook.c)
+set_target_properties(hold_hook PROPERTIES PREFIX "")
+target_link_libraries(hold_hook ${CMAKE_DL_LIBS})

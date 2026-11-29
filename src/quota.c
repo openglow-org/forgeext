@@ -158,6 +158,42 @@ static int unlinked_under(const char *name, size_t len, const char *real, size_t
            && strcmp(name + len - (sizeof(gone) - 1), gone) == 0;
 }
 
+/* A look under /proc/<pid> that failed because the process is gone: its
+ * directory names nothing, or names a process that has ended. */
+static int ended(int e)
+{
+    return e == ENOENT || e == ESRCH;
+}
+
+/* Whether the process pdir is open on is in the group named, as its
+ * /proc/<pid>/cgroup names it (cgroup v2: the one line "0::<path>"): 1,
+ * 0 when it is in another, or when it has ended (it holds nothing for the
+ * group then), -1 with errno when the file cannot be read. */
+static int in_group(int pdir, const char *group)
+{
+    char line[PATH_MAX + 8];
+    int fd = openat(pdir, "cgroup", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return ended(errno) ? 0 : -1;
+    ssize_t k = read(fd, line, sizeof(line) - 1);
+    int saved = errno;
+    close(fd);
+    if (k < 0) {
+        errno = saved;
+        return ended(saved) ? 0 : -1;
+    }
+    line[k] = '\0';
+    line[strcspn(line, "\n")] = '\0';
+    return strncmp(line, "0::", 3) == 0 && strcmp(line + 3, group) == 0;
+}
+
+/* What one measurement has spent on the mappings, across its processes:
+ * the lines and bytes read, and the looks taken. */
+typedef struct {
+    long long lines, bytes;
+    int examined;
+} maps_spent_t;
+
 /* The bytes of the unlinked regular files under the data directory that
  * one process keeps mapped, by its blocks, or -1 with the reason. A
  * mapping holds its file with no descriptor: /proc/<pid>/maps names each
@@ -165,37 +201,50 @@ static int unlinked_under(const char *name, size_t len, const char *real, size_t
  * is examined through /proc/<pid>/map_files/<range>, which the kernel
  * lets a privileged reader follow to the file. A line too long to read
  * whole, or a look the kernel refuses, is a measurement that did not
- * complete. So is one that would take more than QUOTA_OPEN_MAX looks:
- * the mappings of unlinked files under the data directory are counted
- * in *examined across the measurement, and each costs a look and a
- * search of the seen table, so the bound on them is the bound on the
- * measurement's time. The descriptors have that bound by construction
- * (RLIMIT_NOFILE); the mappings do not, since a process may hold tens
- * of thousands of them inside its memory limit. */
-static long long mapped_bytes(pid_t pid, const char *real, size_t rlen, open_file_t *seen, int *nseen, int *examined,
-                              char *err, size_t elen)
+ * complete. So is one that would read more than QUOTA_MAPS_MAX lines or
+ * QUOTA_MAPS_BYTES bytes: every line is counted in *spent as it is read,
+ * before anything looks at what it names, since the reading is what the
+ * package's count of mappings costs. And so is one that would take more
+ * than QUOTA_OPEN_MAX looks: the mappings of unlinked files under the
+ * data directory each cost a look and a search of the seen table. The
+ * descriptors have their bound by construction (RLIMIT_NOFILE); the
+ * mappings do not, since a process may hold tens of thousands of them
+ * inside its memory limit. */
+static long long mapped_bytes(int pdir, pid_t pid, const char *real, size_t rlen, open_file_t *seen, int *nseen,
+                              maps_spent_t *spent, char *err, size_t elen)
 {
-    char path[64], line[PATH_MAX + 128];
+    char line[PATH_MAX + 128];
     long long total = 0;
 
-    snprintf(path, sizeof(path), "/proc/%ld/maps", (long)pid);
-    FILE *f = fopen(path, "re");
+    int mfd = openat(pdir, "maps", O_RDONLY | O_CLOEXEC);
+    FILE *f = mfd >= 0 ? fdopen(mfd, "r") : NULL;
     if (!f) {
-        if (errno == ENOENT)
+        int saved = errno;
+        if (mfd >= 0)
+            close(mfd);
+        if (ended(saved))
             return 0;                                   /* the process ended: it holds nothing now */
-        return fail(err, elen, "cannot read the mappings of process %ld: %s", (long)pid, strerror(errno));
+        return fail(err, elen, "cannot read the mappings of process %ld: %s", (long)pid, strerror(saved));
     }
-    snprintf(path, sizeof(path), "/proc/%ld/map_files", (long)pid);
-    int dfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dfd = openat(pdir, "map_files", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) {
         int saved = errno;
         fclose(f);
-        return saved == ENOENT ? 0 : fail(err, elen, "cannot read the mappings of process %ld: %s", (long)pid,
-                                          strerror(saved));
+        return ended(saved) ? 0 : fail(err, elen, "cannot read the mappings of process %ld: %s", (long)pid,
+                                       strerror(saved));
     }
     while (fgets(line, sizeof(line), f)) {
         struct stat st;
         size_t len = strlen(line);
+        spent->bytes += (long long)len;
+        if (++spent->lines > QUOTA_MAPS_MAX) {
+            total = fail(err, elen, "holds more than %d mappings", QUOTA_MAPS_MAX);
+            break;
+        }
+        if (spent->bytes > QUOTA_MAPS_BYTES) {
+            total = fail(err, elen, "its mappings take more than %lld MiB to list", QUOTA_MAPS_BYTES >> 20);
+            break;
+        }
         if (len == 0 || line[len - 1] != '\n') {
             total = fail(err, elen, "a mapping of process %ld has a name too long to examine", (long)pid);
             break;
@@ -216,7 +265,7 @@ static long long mapped_bytes(pid_t pid, const char *real, size_t rlen, open_fil
             name++;
         if (!unlinked_under(name, strlen(name), real, rlen))
             continue;
-        if (++*examined > QUOTA_OPEN_MAX) {
+        if (++spent->examined > QUOTA_OPEN_MAX) {
             total = fail(err, elen, "holds more than %d mappings of files it unlinked", QUOTA_OPEN_MAX);
             break;
         }
@@ -237,11 +286,12 @@ static long long mapped_bytes(pid_t pid, const char *real, size_t rlen, open_fil
     return total;
 }
 
-long long quota_open_bytes(const char *data, const pid_t *pids, int n, char *err, size_t elen)
+long long quota_open_bytes(const char *data, const pid_t *pids, int n, const char *group, char *err, size_t elen)
 {
     static open_file_t seen[QUOTA_OPEN_MAX];
     char real[PATH_MAX];
-    int nseen = 0, examined = 0;
+    int nseen = 0;
+    maps_spent_t spent = { 0, 0, 0 };
     long long total = 0;
 
     /* The kernel names what a descriptor is open on by its path from
@@ -252,17 +302,37 @@ long long quota_open_bytes(const char *data, const pid_t *pids, int n, char *err
     for (int i = 0; i < n; i++) {
         char dir[64];
         struct dirent *e;
-        snprintf(dir, sizeof(dir), "/proc/%ld/fd", (long)pids[i]);
-        int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (fd < 0) {
-            if (errno == ENOENT)
+        /* The process, once: everything below is read through this
+         * directory, which names this process and no later one with its
+         * pid. */
+        snprintf(dir, sizeof(dir), "/proc/%ld", (long)pids[i]);
+        int pdir = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (pdir < 0) {
+            if (ended(errno))
                 continue;                               /* the process ended: it holds nothing now */
-            return fail(err, elen, "cannot read the open files of process %ld: %s", (long)pids[i], strerror(errno));
+            return fail(err, elen, "cannot read process %ld: %s", (long)pids[i], strerror(errno));
+        }
+        int member = group ? in_group(pdir, group) : 1;
+        if (member <= 0) {
+            int saved = errno;
+            close(pdir);
+            if (member == 0)
+                continue;                               /* another group's, or ended: it holds nothing for this one */
+            return fail(err, elen, "cannot read the group of process %ld: %s", (long)pids[i], strerror(saved));
+        }
+        int fd = openat(pdir, "fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) {
+            int saved = errno;
+            close(pdir);
+            if (ended(saved))
+                continue;                               /* the process ended: it holds nothing now */
+            return fail(err, elen, "cannot read the open files of process %ld: %s", (long)pids[i], strerror(saved));
         }
         DIR *d = fdopendir(fd);
         if (!d) {
             int saved = errno;
             close(fd);
+            close(pdir);
             return fail(err, elen, "cannot read the open files of process %ld: %s", (long)pids[i], strerror(saved));
         }
         while ((errno = 0, e = readdir(d)) != NULL) {
@@ -295,11 +365,14 @@ long long quota_open_bytes(const char *data, const pid_t *pids, int n, char *err
         if (total >= 0 && !e && errno != 0)
             total = fail(err, elen, "cannot read the open files of process %ld: %s", (long)pids[i], strerror(errno));
         closedir(d);
-        if (total < 0)
+        if (total < 0) {
+            close(pdir);
             return -1;
+        }
         /* Then what it keeps mapped with no descriptor, the files its
          * descriptors hold counted once. */
-        long long mapped = mapped_bytes(pids[i], real, rlen, seen, &nseen, &examined, err, elen);
+        long long mapped = mapped_bytes(pdir, pids[i], real, rlen, seen, &nseen, &spent, err, elen);
+        close(pdir);
         if (mapped < 0)
             return -1;
         total += mapped;

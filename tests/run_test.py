@@ -44,6 +44,11 @@ that host, never started, in words that name the manifest.
 A package the operator removes inside the
 turn that measures it, after the host has read the state and before it
 measures, is not set aside by the measurement its removal breaks. A
+measurement held long (a preloaded hook holds its read of a service's
+mappings) holds up nothing of the loop: an armed window that opens
+meanwhile freezes every service at once, and a service killed meanwhile
+is started again; the verdict on the start that ended, over its quota,
+comes back inside a window and changes nothing. A
 package granted sender.keep_out that asks to keep the Grbl sender out has
 its claim kept fresh beside the holds, until it is disabled. A package
 granted button that keeps asking for a press has each ask carried to the
@@ -837,7 +842,11 @@ def main():
         f.write(TOKEN + "\n")
     os.chmod(token_file, 0o600)
 
-    daemon_env = dict(os.environ, FFLOG_STDERR="1", FFLOG_SOCK="/nonexistent", FORGEEXT_HOST_TOKEN_FILE=token_file)
+    # The hook that holds a measurement while the file hold_maps names is there; with no such file it does nothing.
+    hold_maps = os.path.join(top, "hold-maps")
+    hold_hook = os.environ.get("HOLD_HOOK") or os.path.join(os.path.dirname(os.path.abspath(FORGEEXT)), "hold_hook.so")
+    daemon_env = dict(os.environ, FFLOG_STDERR="1", FFLOG_SOCK="/nonexistent", FORGEEXT_HOST_TOKEN_FILE=token_file,
+                      LD_PRELOAD=hold_hook, HOLD_MAPS=hold_maps)
 
     def start_daemon(grace=False):
         """The host; with grace, its shutdown grace held open 4 s for the cases that look inside it, and for the
@@ -1569,6 +1578,52 @@ def main():
         r = fx("enable", sid)
         check(r.get("ok") is True and wait_for(lambda: svc(sid).get("state") == "running" and svc(sid)["pid"] != spid, 20),
               "its data cleared and enabled again, it runs again: %s %s", r.get("error", ""), svc(sid))
+
+        print("a measurement held long holds up nothing of the loop: a window freezes every service at once, a service "
+              "killed meanwhile starts again, and the verdict on the start that ended changes nothing")
+        swalks = opens_of(os.path.join(root, "data", sid))
+        spid = svc(sid)["pid"]
+        again = None
+
+        def all_frozen():
+            up = running()
+            return up and all(svc(i).get("frozen") or svc(i).get("job_limited") for i in up)
+
+        try:
+            # Just after a measurement, so that the next one, 10 s on, walks the 2 MiB and then waits in its read of
+            # the service's mappings: over its storage:1, as that start is measured.
+            check(wait_for(lambda: swalks and time.monotonic() < swalks[-1] + 5, 15, poll=0.1), "the host measures it")
+            with open(big, "wb") as f:
+                f.write(b"x" * (2 << 20))
+            with open(hold_maps, "w") as f:
+                f.write("%d\n" % spid)
+            check(wait_for(lambda: os.path.exists(hold_maps + ".held"), 15, poll=0.1),
+                  "a measurement waits in its read of the service's mappings, its data directory walked")
+            facts["armed"] = True
+            check(wait_for(all_frozen, 5, poll=0.1) and os.path.exists(hold_maps + ".held"),
+                  "an armed window opened while it waits: every service frozen at once, the measurement still held: %s",
+                  running())
+            facts["armed"] = False
+            check(wait_for(lambda: not svc(sid).get("frozen"), 5, poll=0.1), "the window closed: thawed")
+            os.kill(spid, signal.SIGKILL)
+            again = wait_for(lambda: svc(sid).get("state") == "running" and svc(sid).get("pid") not in (0, spid)
+                             and svc(sid)["pid"], 20)
+            os.unlink(big)                              # the measurements after the one held find it inside its quota
+            check(again and os.path.exists(hold_maps + ".held"),
+                  "killed while the measurement waits: started again (pid %s), the measurement still held", again)
+            facts["armed"] = True
+            check(wait_for(all_frozen, 5, poll=0.1), "a second window opens, and every service is frozen: %s", running())
+            at = mark()
+        finally:
+            if os.path.exists(hold_maps):
+                os.unlink(hold_maps)
+        dropped = wait_for(lambda: since(at, "%s: measured as a start that has ended" % sid), 5, poll=0.1)
+        check(dropped and svc(sid).get("state") == "running" and svc(sid).get("pid") == again and all_frozen()
+              and not since(at, ": thawed") and not since(at, "started as") and not since(at, "set aside"),
+              "the verdict on the start that ended, over its quota, comes back inside the window: dropped, and nothing "
+              "thawed, started or stopped: %s", svc(sid))
+        facts["armed"] = False
+        check(wait_for(lambda: not svc(sid).get("frozen"), 5), "and thawed when the window closes")
 
         print("a data directory the host cannot measure is set aside too, and back once it can be; a command holding "
               "the root's lock meanwhile holds up nothing of the host's turn")

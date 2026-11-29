@@ -9,7 +9,8 @@
  * with the cgroup, the network allowlist, and the launcher. A service's
  * output comes back on a pipe and goes to the log, a line at a time, under
  * the package's name. What every service is doing is written to
- * status.json whenever it changes.
+ * status.json whenever it changes. The storage quota's measurement runs
+ * on a thread of its own, and the loop applies its verdicts.
  */
 #define _GNU_SOURCE
 #include "run.h"
@@ -20,6 +21,7 @@
 #include <jansson.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +51,39 @@ typedef struct {
     int muted;
 } logpipe_t;
 
+/* One running service as the measuring thread takes it: a copy made on
+ * the loop, so that the thread reads nothing the loop changes, and the
+ * verdict it brings back. */
+typedef struct {
+    char id[64];
+    pid_t pid;                                  /* the start measured: its pid and its time */
+    double started;
+    char data[420];
+    long long may;                              /* its quota, in bytes */
+    char cg_parent[256];                        /* where its group is, for the thread to read its processes */
+    char group[340];                            /* its group as /proc/<pid>/cgroup names it, or "" for no check */
+    pid_t pids[RUN_PIDS];                       /* the thread's: its group's processes, read just before them */
+    int npids;
+    long long used;                             /* the verdict: what it holds, or -1 with the reason in err */
+    char err[300];
+} quota_job_t;
+
+typedef enum { QUOTA_IDLE = 0, QUOTA_POSTED, QUOTA_DONE } quota_phase_t;
+
+/* The measuring thread and the loop meet here, under mu, and nowhere
+ * else: the loop posts the jobs and takes the verdicts back; the thread
+ * copies the jobs out, measures with no lock held, and copies the
+ * verdicts in. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t thread;
+    int started, stop;
+    quota_phase_t phase;
+    quota_job_t job[SUPER_MAX_SERVICES];
+    int n;
+} quota_meter_t;
+
 typedef struct {
     const run_cfg_t *cfg;
     logpipe_t logs[SUPER_MAX_SERVICES];
@@ -56,7 +91,8 @@ typedef struct {
     char unreachable[300];                      /* the last word on a root no account can walk to, said once */
     holdkeep_t holds;
     holdkeep_t senders;             /* the claims on the Grbl sender, kept as holds are */
-    double quota_at;                            /* when the data directories were last measured */
+    double quota_at;                            /* when a measurement of the data directories was last posted */
+    quota_meter_t meter;
     evfeed_t feed;
     api_t api;
     char dropped[SUPER_MAX_SERVICES][64];       /* the advisory holds dropped at the last turn, each said once */
@@ -653,71 +689,214 @@ static int still_installed(const run_t *r, const svc_t *s)
     return p && run_conf_digest(p) == s->conf_wanted;
 }
 
-/* What the service holds open after unlinking it, by the descriptors of
- * the processes in its group: a file with no name still holds its blocks.
- * -1 with the reason when the group's processes or their open files
- * cannot be read. */
-static long long open_bytes(const run_t *r, const svc_t *s, const char *data, char *err, size_t elen)
+/* A service's group as /proc/<pid>/cgroup names it: its path under the
+ * cgroup v2 mount. A parent outside that mount names nothing to check
+ * against (""), and its processes are taken as the group's. */
+static void run_group_name(const char *cg_parent, const char *id, char *out, size_t olen)
 {
-    pid_t pids[RUN_PIDS];
-    int n = cg_procs(r->cfg->cg_parent, s->id, pids, RUN_PIDS);
-    if (n < 0) {
-        snprintf(err, elen, "cannot read the processes of its group");
-        return -1;
+    static const char mount[] = "/sys/fs/cgroup";
+    size_t ml = sizeof(mount) - 1;
+    out[0] = '\0';
+    if (strncmp(cg_parent, mount, ml) == 0 && cg_parent[ml] == '/')
+        snprintf(out, olen, "%.200s/%.63s", cg_parent + ml, id);
+}
+
+/* One service's measurement, on the measuring thread: its data
+ * directory's tree, then what its processes hold open or mapped there
+ * unlinked (a file with no name still holds its blocks). The group's
+ * processes are read after the walk, just before their files, and each
+ * is read only while it is still in the group: a pid the group gave up
+ * and another process took is not counted as the group's. The verdict
+ * goes into j->used, -1 with the reason when the tree, the group's
+ * processes, or their open files and mappings cannot be read or are past
+ * their bounds. */
+static void quota_measure(quota_job_t *j)
+{
+    long long held;
+    j->err[0] = '\0';
+    j->used = quota_dir_bytes(j->data, j->may / QUOTA_ENTRY_BYTES, j->err, sizeof(j->err));
+    if (j->used < 0)
+        return;
+    j->npids = cg_procs(j->cg_parent, j->id, j->pids, RUN_PIDS);
+    if (j->npids < 0) {
+        snprintf(j->err, sizeof(j->err), "cannot read the processes of its group");
+        j->used = -1;
+        return;
     }
-    return quota_open_bytes(data, pids, n, err, elen);
+    held = quota_open_bytes(j->data, j->pids, j->npids, j->group[0] ? j->group : NULL, j->err, sizeof(j->err));
+    j->used = held < 0 ? -1 : j->used + held;
+}
+
+/* The measuring thread: it takes each posted measurement whole, measures
+ * with no lock held, and hands the verdicts back. Its own copy of the
+ * jobs is its alone. */
+static void *quota_thread(void *arg)
+{
+    quota_meter_t *q = arg;
+    static quota_job_t mine[SUPER_MAX_SERVICES];
+    for (;;) {
+        pthread_mutex_lock(&q->mu);
+        while (!q->stop && q->phase != QUOTA_POSTED)
+            pthread_cond_wait(&q->cv, &q->mu);
+        if (q->stop) {
+            pthread_mutex_unlock(&q->mu);
+            return NULL;
+        }
+        int n = q->n;
+        memcpy(mine, q->job, sizeof(mine[0]) * (size_t)n);
+        pthread_mutex_unlock(&q->mu);
+        for (int i = 0; i < n; i++)
+            quota_measure(&mine[i]);
+        pthread_mutex_lock(&q->mu);
+        memcpy(q->job, mine, sizeof(mine[0]) * (size_t)n);
+        q->phase = QUOTA_DONE;
+        pthread_mutex_unlock(&q->mu);
+    }
+}
+
+static int quota_meter_start(quota_meter_t *q, char *err, size_t elen)
+{
+    pthread_attr_t ta;
+    memset(q, 0, sizeof(*q));
+    pthread_mutex_init(&q->mu, NULL);
+    pthread_cond_init(&q->cv, NULL);
+    pthread_attr_init(&ta);
+    pthread_attr_setstacksize(&ta, 256 * 1024);
+    q->started = pthread_create(&q->thread, &ta, quota_thread, q) == 0;
+    pthread_attr_destroy(&ta);
+    if (!q->started)
+        snprintf(err, elen, "cannot start the thread that measures the data directories");
+    return q->started ? 0 : -1;
+}
+
+/* After every service has stopped: a measurement under way reads
+ * processes that are gone and a tree inside its bounds, and ends. */
+static void quota_meter_stop(quota_meter_t *q)
+{
+    if (!q->started)
+        return;
+    pthread_mutex_lock(&q->mu);
+    q->stop = 1;
+    pthread_cond_signal(&q->cv);
+    pthread_mutex_unlock(&q->mu);
+    pthread_join(q->thread, NULL);
+    q->started = 0;
+}
+
+/* Sets one service aside for its storage, in words that say why and the
+ * way out. The reason is built here and not in s->reason: the supervisor
+ * stops the service first, which writes its own words there, and a reason
+ * that pointed at that buffer would be gone by the time it was copied
+ * back. */
+static void quota_aside(super_t *sv, const svc_t *s, const char *why, const char *remedy)
+{
+    char aside[160];
+    fflog(LOG_WARNING, "%s: %s: set aside", s->id, why);
+    snprintf(aside, sizeof(aside), "%.99s: %s", why, remedy);
+    super_quarantine(sv, s->id, aside);
+}
+
+/* One verdict back from the thread, applied only to the start it
+ * measured: a service that ended and was started again since, or that
+ * is no longer running, is not judged by what its last start held. */
+static void quota_apply(run_t *r, super_t *sv, const quota_job_t *j)
+{
+    char why[200];
+    svc_t *s = NULL;
+    for (int i = 0; i < sv->n && !s; i++)
+        if (strcmp(sv->svc[i].id, j->id) == 0)
+            s = &sv->svc[i];
+    if (j->used >= 0 && j->used <= j->may)
+        return;
+    if (!super_same_start(s, j->pid, j->started)) {
+        fflog(LOG_INFO, "%s: measured as a start that has ended: its verdict is dropped", j->id);
+        return;
+    }
+    if (j->used < 0) {
+        if (!still_installed(r, s))
+            return;
+        snprintf(why, sizeof(why), "its data directory could not be measured (%.150s)", j->err);
+    } else {
+        snprintf(why, sizeof(why), "its data directory holds %lld MiB and it may hold %lld", j->used >> 20,
+                 j->may >> 20);
+    }
+    quota_aside(sv, s, why, "remove the package, or clear its data and enable it again");
 }
 
 /* Each running service's data directory, measured on its own slow
  * cadence, with what its processes hold open there unlinked. A service
  * over what its manifest asked for, in bytes or in files and directories
  * (one per QUOTA_ENTRY_BYTES of its quota), is quarantined: stopped,
- * remembered, and shown with the reason. So is one whose
- * manifest cannot be read or whose data directory cannot be measured:
- * what cannot be read is never taken for nothing, and one measurement is
- * the bound, since it is synchronous and has no slow case to wait out.
+ * remembered, and shown with the reason. So is one whose manifest cannot
+ * be read, at once, or whose data directory cannot be measured: what
+ * cannot be read is never taken for nothing, and one measurement is the
+ * bound, since every part of it has a bound of its own (the entries, the
+ * depth, the mappings) and no slow case to wait out.
+ *
+ * The measurement runs on the measuring thread, from copies the turn
+ * takes (each running service's id, its start, its group, its data
+ * directory and its quota; the thread reads the group's processes itself,
+ * just before their files), so that a package that makes it long holds up
+ * nothing of the loop: the freeze for an armed window and the hold files
+ * go on meanwhile. The verdicts come back to a later turn, up to one turn
+ * after the measurement ends, and the next measurement is posted only
+ * once they have.
+ *
  * The host does not delete a package's data: that is the operator's to
  * do, by removing the package or by clearing the directory and enabling
  * it again. A manifest that cannot be read is not in the data, and the
  * way out of that is to remove the package and install it again. */
 static void quota_turn(run_t *r, super_t *sv, double now)
 {
-    if (now - r->quota_at < QUOTA_EVERY_S)
+    quota_meter_t *q = &r->meter;
+    static quota_job_t jobs[SUPER_MAX_SERVICES];
+    int n = -1, idle;
+
+    pthread_mutex_lock(&q->mu);
+    if (q->phase == QUOTA_DONE) {
+        n = q->n;
+        memcpy(jobs, q->job, sizeof(jobs[0]) * (size_t)n);
+        q->phase = QUOTA_IDLE;
+    }
+    idle = q->phase == QUOTA_IDLE;
+    pthread_mutex_unlock(&q->mu);
+    for (int i = 0; i < n; i++)
+        quota_apply(r, sv, &jobs[i]);
+
+    if (!idle || now - r->quota_at < QUOTA_EVERY_S)
         return;
     r->quota_at = now;
+    n = 0;
     for (int i = 0; i < sv->n; i++) {
         svc_t *s = &sv->svc[i];
         manifest_t m;
-        char data[420], err[300], why[200];
-        const char *remedy = "remove the package, or clear its data and enable it again";
-        long long used = -1, may = 0, held = 0;
+        char err[300], why[200];
         if (s->state != SVC_RUNNING)
             continue;
-        snprintf(data, sizeof(data), "%.255s/data/%.63s", r->cfg->ext.root, s->id);
         if (ext_manifest_of(&r->cfg->ext, s->id, &m, err, sizeof(err)) != 0) {
             snprintf(why, sizeof(why), "its manifest could not be read (%.150s)", err);
-            remedy = "remove the package and install it again";
-        } else if ((may = quota_of(&m), used = quota_dir_bytes(data, may / QUOTA_ENTRY_BYTES, err, sizeof(err))) < 0
-                   || (held = open_bytes(r, s, data, err, sizeof(err))) < 0) {
-            used = -1;
-            snprintf(why, sizeof(why), "its data directory could not be measured (%.150s)", err);
-        } else {
-            used += held;
-            if (used <= may)
-                continue;
-            snprintf(why, sizeof(why), "its data directory holds %lld MiB and it may hold %lld", used >> 20, may >> 20);
-        }
-        if (used < 0 && !still_installed(r, s))
+            if (still_installed(r, s))
+                quota_aside(sv, s, why, "remove the package and install it again");
             continue;
-        fflog(LOG_WARNING, "%s: %s: set aside", s->id, why);
-        /* The reason is built here and not in s->reason: the supervisor
-         * stops the service first, which writes its own words there, and
-         * a reason that pointed at that buffer would be gone by the time
-         * it was copied back. */
-        char aside[160];
-        snprintf(aside, sizeof(aside), "%.99s: %s", why, remedy);
-        super_quarantine(sv, s->id, aside);
+        }
+        quota_job_t *j = &jobs[n++];
+        memset(j, 0, sizeof(*j));
+        snprintf(j->id, sizeof(j->id), "%s", s->id);
+        j->pid = s->pid;
+        j->started = s->started;
+        snprintf(j->data, sizeof(j->data), "%.255s/data/%.63s", r->cfg->ext.root, s->id);
+        j->may = quota_of(&m);
+        snprintf(j->cg_parent, sizeof(j->cg_parent), "%s", r->cfg->cg_parent);
+        run_group_name(r->cfg->cg_parent, s->id, j->group, sizeof(j->group));
     }
+    if (n == 0)
+        return;
+    pthread_mutex_lock(&q->mu);
+    memcpy(q->job, jobs, sizeof(jobs[0]) * (size_t)n);
+    q->n = n;
+    q->phase = QUOTA_POSTED;
+    pthread_cond_signal(&q->cv);
+    pthread_mutex_unlock(&q->mu);
 }
 
 /* ---- motion ------------------------------------------------------------------- */
@@ -1339,6 +1518,15 @@ int run_daemon(const run_cfg_t *cfg)
         return 1;
     }
     api_set_said(&r.api, broker_said, &r);
+    if (quota_meter_start(&r.meter, err, sizeof(err)) != 0) {
+        fflog(LOG_ERR, "not starting: %s", err);
+        api_stop(&r.api);
+        evfeed_stop(&r.feed);
+        holdkeep_stop(&r.holds);
+        holdkeep_stop(&r.senders);
+        close(lfd);
+        return 1;
+    }
     super_init(&sv, &OPS, &r);
     /* What the last host kept is taken up before anything runs, from
      * the state as it reads now; one that does not read now is left for
@@ -1475,6 +1663,7 @@ int run_daemon(const run_cfg_t *cfg)
         if (sv.svc[i].hold_required)
             holdkeep_raise(&r.holds, sv.svc[i].id, "the extension host is stopping");
     super_stop_all(&sv, "the extension host is stopping");
+    quota_meter_stop(&r.meter);
     holdkeep_stop(&r.holds);
     holdkeep_stop(&r.senders);
     api_stop(&r.api);

@@ -30,7 +30,8 @@
  * install or an enable, as the sync reads it or as the write finds it)
  * lets the service out, and a destination the operator names does not.
  * A quarantine kept outside the state is taken up for a service that is
- * not running, and refused for one that is. A start whose names are being
+ * not running, and refused for one that is. A start is its pid and the
+ * time it began: the same pid started since is another start. A start whose names are being
  * looked up is put off a moment, with nothing counted, no backoff grown
  * and the stagger not spent. A service is healthy only on the install it
  * was started from. The status file takes what the host writes whole, at
@@ -732,6 +733,23 @@ int main(void)
         got = machine_conf_value(d, "ext_enabled", v, sizeof(v));
         CHECK(got == -1, "a settings file that does not read: %d", got);
         rmdir(d);
+    }
+
+    /* A start is its pid and the time it began, both: one started since
+     * under the same pid (a pid reused) is not the start a judgment was
+     * made of, and neither is one under another pid at the same time. */
+    {
+        svc_t s;
+        memset(&s, 0, sizeof(s));
+        s.state = SVC_RUNNING;
+        s.pid = 4242;
+        s.started = 100.5;
+        CHECK(super_same_start(&s, 4242, 100.5), "the start it was measured as");
+        CHECK(!super_same_start(&s, 4242, 160.0), "the same pid, started since, is another start");
+        CHECK(!super_same_start(&s, 4243, 100.5), "another pid is another start");
+        s.state = SVC_BACKOFF;
+        CHECK(!super_same_start(&s, 4242, 100.5) && !super_same_start(NULL, 4242, 100.5),
+              "a service not running, or none, is no start");
     }
 
     printf("%s: super_test, %d failure%s\n", fails ? "FAIL" : "PASS", fails, fails == 1 ? "" : "s");

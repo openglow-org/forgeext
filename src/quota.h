@@ -19,8 +19,9 @@
  * empty file takes no block and costs the quota nothing by its bytes,
  * and the machine's storage has a fixed number of inodes, so a package
  * may hold one file or directory per QUOTA_ENTRY_BYTES of its quota. The
- * bound on the entries also bounds the walk, which runs on the host's
- * one thread.
+ * bound on the entries also bounds the walk. The host measures on a
+ * thread of its own, off the loop that freezes the services for an armed
+ * window (run.c).
  *
  * A package that declares no `storage` still has a data directory, and it
  * gets QUOTA_DEFAULT_MIB. Declaring the capability raises it, to what it
@@ -71,8 +72,20 @@ long long quota_dir_bytes(const char *path, long long max_entries, char *err, si
  * mappings of unlinked files have no such bound of their own, and each
  * costs a look through map_files and a search of the table: a
  * measurement that would take more than this many looks does not
- * complete, which bounds its time as the entry bound does the walk's. */
+ * complete. */
 #define QUOTA_OPEN_MAX (32 * 256)
+
+/* The mappings are read a line each from /proc/<pid>/maps, and how many
+ * there are, and how long each line is, are the package's to choose: a
+ * process may hold tens of thousands inside its memory limit. Every line
+ * is counted, whatever file it names or none: a measurement that would
+ * read more than QUOTA_MAPS_MAX lines, or more than QUOTA_MAPS_BYTES
+ * bytes of them, across all the processes given, does not complete. A
+ * Python interpreter with its common modules maps about 120 lines on a
+ * build host. These bound the measurement's reading of the mappings as
+ * the entry bound does the walk. */
+#define QUOTA_MAPS_MAX   65536
+#define QUOTA_MAPS_BYTES (16LL << 20)
 
 /* What a service holds open or mapped after unlinking it is counted too,
  * by the descriptors and the mappings of its processes: a name is not
@@ -83,13 +96,20 @@ long long quota_dir_bytes(const char *path, long long max_entries, char *err, si
  * mapped unlinked, each read from /proc/<pid>/fd and /proc/<pid>/maps
  * (the mapped file itself through /proc/<pid>/map_files, which the
  * kernel lets root follow), a file held more than once counted once by
- * its inode. A process that is gone holds nothing. -1, with the reason,
+ * its inode. A process that is gone holds nothing. With group given (the
+ * group's path as /proc/<pid>/cgroup names it), a process that is not in
+ * that group holds nothing for it either: each process is opened once as
+ * its /proc/<pid> directory, its group read there, and its descriptors
+ * and mappings read through that same directory, so a pid that ends and
+ * is taken by another process meanwhile is never read as the group's.
+ * -1, with the reason,
  * when a process's open files or mappings cannot be read or examined
- * for a reason other than its ending, or when the processes together
+ * for a reason other than its ending, when the processes together
  * hold more than QUOTA_OPEN_MAX mappings of unlinked files under the
- * data directory. What is not seen: a descriptor in
+ * data directory, or when their mappings take more than QUOTA_MAPS_MAX
+ * lines or QUOTA_MAPS_BYTES bytes to read. What is not seen: a descriptor in
  * flight in a socket's queue, sent and never received, has no entry
  * under /proc; the partition's root reserve is the floor under that. */
-long long quota_open_bytes(const char *data, const pid_t *pids, int n, char *err, size_t elen);
+long long quota_open_bytes(const char *data, const pid_t *pids, int n, const char *group, char *err, size_t elen);
 
 #endif
