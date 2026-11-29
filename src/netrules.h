@@ -47,9 +47,13 @@ typedef struct {
 } net_env_t;
 
 /* Is table inet ffx loaded, and the image's: the output hook with policy
- * accept, the pool's range jumping to `pool`, the machine refused ahead of
- * the map, a tail that refuses, the `allow` map? 0, or -1 with words. No
- * service starts without it. */
+ * accept, the pool's range jumping to `pool` as that hook's first rule,
+ * the machine (every packet out through lo: 127.0.0.0/8, ::1 and the
+ * machine's own addresses, on every port) refused as `pool`'s first rule,
+ * ahead of the map, a tail that refuses, `refuse` exactly the image's two
+ * rules (a TCP reset, then a drop, neither with a condition), the `allow`
+ * map? 0, or -1 with words. No service starts without it: it is asked at
+ * every start. */
 int net_base_ok(const net_env_t *env, char *err, size_t elen);
 
 /* The destinations' names, each asked on a thread of its own and never

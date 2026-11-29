@@ -8,7 +8,10 @@
 In a network and mount namespace of its own, with a peer namespace on a veth
 pair, a private /etc/hosts and /etc/resolv.conf, and the image's rule file
 (ffx.nft, from the forgefirm repository) loaded: `forgeext net-check` holds
-the table to its shape, each part of it taken out in turn refused; nft runs
+the table to its shape, each part of it taken out in turn refused, and so
+is a rule ahead of the pool's jump or of the loopback refusal (one ending
+in the same jump included), and a refusal chain that is not exactly the
+image's two rules (an accept ahead of them, or both made conditional); nft runs
 with no signal blocked and none ignored; `net-allow` opens a pool account's declared
 destination, by name, and nothing else, and replaces what the account had; a
 destination that is this machine, by address or by name, is refused in
@@ -28,7 +31,10 @@ in about 3.5 s, each name with its own bound; --listen lets the account
 answer on its port; --dns opens the
 resolvers that are not this machine; `net-revoke` closes everything. The listening port answers callers and is no
 way out: a connection the account opens from it reaches its declared
-destinations and nothing else.
+destinations and nothing else. Whatever the account's chain holds, the
+machine on loopback is refused: its connects to 127.0.0.1, 127.0.0.2 and
+::1 on four ports (each with a listener of root's there), its UDP to the
+resolver there, and its own listener's answer to a caller there.
 
 Needs root, nft, ip, nsenter, unshare, the built forgeext (FORGEEXT), and
 the rule file (FFX_RULES, default the sibling forgefirm checkout). Exits 77
@@ -153,7 +159,8 @@ def attempt(uid, addr, port, udp=False, sport=0):
                 os.setgroups([])
                 os.setgid(uid)
                 os.setuid(uid)
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+            s = socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET,
+                              socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
             s.settimeout(3.0)
             if sport:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -255,6 +262,30 @@ def main():
              "does not send the account pool"),
             ("letting what the map lets fall through go", image.replace("\t\tjump refuse\n", ""), "lets fall through"),
             ("whose refusal resets nothing", "".join(l for l in image.splitlines(True) if "reject with tcp reset" not in l),
+             "does not refuse"),
+            # A rule ahead of either first rule could accept what the pool sends to the machine, loopback included:
+            # one that ends in the same jump as the real first rule, with a condition, is no exception.
+            ("with a near miss ahead of the pool's jump",
+             image.replace("\t\tmeta skuid 800-831 jump pool\n",
+                           "\t\tip daddr 1.2.3.4 jump pool\n\t\tmeta skuid 800 accept\n\t\tmeta skuid 800-831 jump pool\n"),
+             "a rule ahead of the account pool's jump"),
+            ("with a near miss ahead of the loopback refusal",
+             image.replace('\t\toifname "lo" jump refuse\n',
+                           '\t\tip daddr 1.2.3.4 jump refuse\n\t\tmeta skuid 800 accept\n\t\toifname "lo" jump refuse\n'),
+             "a rule ahead of its refusal of the machine itself"),
+            # The refusal both lead to, exactly the image's: an accept ahead of it, or the two made conditional,
+            # returns the packet to the hook's policy accept.
+            ("whose refusal starts with an accept",
+             image.replace("\t\tmeta l4proto tcp counter reject with tcp reset\n",
+                           "\t\taccept\n\t\tmeta l4proto tcp counter reject with tcp reset\n"),
+             "does not refuse"),
+            ("whose refusal holds a condition",
+             image.replace("\t\tmeta l4proto tcp counter reject with tcp reset\n\t\tcounter drop\n",
+                           "\t\tip daddr 10.9.9.9 meta l4proto tcp counter reject with tcp reset\n"
+                           "\t\tip daddr 10.9.9.9 counter drop\n"),
+             "does not refuse"),
+            ("whose drop alone holds a condition",
+             image.replace("\t\tcounter drop\n", "\t\tip daddr 10.9.9.9 counter drop\n"),
              "does not refuse")):
         crippled = os.path.join(top, "crippled.nft")
         with open(crippled, "w") as g:
@@ -396,6 +427,50 @@ def main():
     check(out == "ok", "and the declared one still opens from it -> %s", out)
     out = attempt(UID, PEER_ADDR, p2, sport=lport)
     check(out != "ok", "the undeclared one still does not -> %s", out)
+
+    print("the machine on loopback is refused, at every address and port, whatever the account's chain holds")
+    # A listener of root's at each place: root's connect is taken, so the account's refusal is the table's. Its chain
+    # holds every kind of rule the host writes: a destination on one of these ports, --dns, --listen.
+    r = fx("net-allow", str(UID), "--dns", "--listen", str(lport), "peer.test:%d" % p1)
+    check(r.get("ok") is True, "the account holds a destination, --dns and --listen %d -> %s", lport, r.get("error"))
+    held = []
+    for addr in ("127.0.0.1", "127.0.0.2", "::1"):
+        for port in (23, 80, 443, p1):
+            s = socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((addr, port))
+            s.listen(16)
+            held.append(s)
+            root, acct = attempt(0, addr, port), attempt(UID, addr, port)
+            check(root == "ok" and acct == "refused", "%s port %d: root %s, the account %s", addr, port, root, acct)
+    check(attempt(UID, "127.0.0.53", 53, udp=True) == "eperm", "UDP to the resolver on loopback is dropped")
+    # Its own listener on loopback: its answer to a caller there is a packet to the machine, the --listen rule's port.
+    hold_r, hold_w = os.pipe()
+    up_r, up_w = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(hold_w)
+        os.close(up_r)
+        os.setgroups([])
+        os.setgid(UID)
+        os.setuid(UID)
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", lport))
+        s.listen(16)
+        os.write(up_w, b"l")
+        os.read(hold_r, 1)
+        os._exit(0)
+    os.close(hold_r)
+    os.close(up_w)
+    os.read(up_r, 1)
+    os.close(up_r)
+    out = attempt(0, "127.0.0.1", lport)
+    check(out != "ok", "the account's listener on 127.0.0.1:%d answers no caller there -> %s", lport, out)
+    os.close(hold_w)
+    os.waitpid(child, 0)
+    for s in held:
+        s.close()
 
     print("net-revoke closes everything")
     fx("net-allow", str(UID), "peer.test:%d" % p1)

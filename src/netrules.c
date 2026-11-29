@@ -162,9 +162,55 @@ static const char *chain_of(const char *table, const char *name, char *out, size
     return out;
 }
 
+#define RULES_MAX 8
+#define RULE_LEN  256
+
+/* A chain's rules as nft lists them, one per line, normalized: no indent,
+ * no base chain's "type ...;" line, a counter's "packets N bytes N" taken
+ * out and a "# handle N" too, so that a rule compares as the rule file
+ * writes it. The count, at most RULES_MAX + 1 (more rules than that). An
+ * empty rule list leaves rules[0] "". */
+static int chain_rules(const char *chain, char rules[RULES_MAX][RULE_LEN])
+{
+    int n = 0;
+    rules[0][0] = '\0';
+    for (const char *p = chain; *p;) {
+        size_t len = strcspn(p, "\r\n");
+        const char *line = p;
+        p += len;
+        p += strspn(p, "\r\n");
+        while (len && (*line == ' ' || *line == '\t'))
+            line++, len--;
+        while (len && (line[len - 1] == ' ' || line[len - 1] == '\t'))
+            len--;
+        if (!len || strncmp(line, "type ", 5) == 0)
+            continue;
+        if (n == RULES_MAX)
+            return RULES_MAX + 1;
+        char *out = rules[n++];
+        size_t o = 0;
+        for (size_t i = 0; i < len && o + 1 < RULE_LEN;) {
+            unsigned long a, b;
+            int used = 0;
+            if (strncmp(line + i, "counter packets ", 16) == 0
+                && sscanf(line + i, "counter packets %lu bytes %lu%n", &a, &b, &used) == 2 && used > 0) {
+                o += (size_t)snprintf(out + o, RULE_LEN - o, "counter");
+                i += (size_t)used;
+                continue;
+            }
+            if (strncmp(line + i, " # handle ", 10) == 0)
+                break;
+            out[o++] = line[i++];
+        }
+        out[o] = '\0';
+    }
+    return n;
+}
+
 int net_base_ok(const net_env_t *env, char *err, size_t elen)
 {
     char table[8192], chain[2048], want[64];
+    char rules[RULES_MAX][RULE_LEN];
     const char *argv[] = { "", "list", "table", "inet", "ffx", NULL };
     if (nft_run(env, argv, NULL, table, sizeof(table)) != 0)
         return fail(err, elen, "table inet ffx is not loaded: the image's deny rules are missing");
@@ -176,15 +222,26 @@ int net_base_ok(const net_env_t *env, char *err, size_t elen)
     if (!strstr(chain, want))
         return fail(err, elen, "table inet ffx does not send the account pool (%d-%d) to its refusal", NET_POOL_FIRST,
                     NET_POOL_LAST);
+    /* First, each in its chain, and the refusal they lead to exactly the
+     * image's: a rule ahead of any of them, or a refusal with a condition,
+     * could let through what a pool account sends to the machine, loopback
+     * included. */
+    chain_rules(chain, rules);
+    if (strcmp(rules[0], want) != 0)
+        return fail(err, elen, "table inet ffx has a rule ahead of the account pool's jump: it is not the image's");
     if (!chain_of(table, "pool", chain, sizeof(chain)))
         return fail(err, elen, "table inet ffx has no pool chain: it is not the image's");
     const char *lo = strstr(chain, "oifname \"lo\" jump refuse"), *map = strstr(chain, "vmap @allow");
     if (!lo || !map || lo > map)
         return fail(err, elen, "table inet ffx does not refuse the machine itself ahead of the allow map");
+    chain_rules(chain, rules);
+    if (strcmp(rules[0], "oifname \"lo\" jump refuse") != 0)
+        return fail(err, elen, "table inet ffx has a rule ahead of its refusal of the machine itself");
     if (!strstr(map, "jump refuse"))
         return fail(err, elen, "table inet ffx does not refuse what the allow map lets fall through");
-    if (!chain_of(table, "refuse", chain, sizeof(chain)) || !strstr(chain, "reject with tcp reset") || !strstr(chain, "drop"))
-        return fail(err, elen, "table inet ffx's refusal does not refuse");
+    if (!chain_of(table, "refuse", chain, sizeof(chain)) || chain_rules(chain, rules) != 2
+        || strcmp(rules[0], "meta l4proto tcp counter reject with tcp reset") != 0 || strcmp(rules[1], "counter drop") != 0)
+        return fail(err, elen, "table inet ffx's refusal does not refuse: it is not the image's two rules");
     return 0;
 }
 

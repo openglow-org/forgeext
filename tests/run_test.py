@@ -102,7 +102,9 @@ mount that is not shared (this namespace's, as unshare leaves it) is a
 machine not ready, until the test makes it shared. A start whose name is
 being looked up is put off, the turn going on, and a name the resolver
 never answers is then a start the machine is not ready for, never
-counted; so is a full /data; a LAN name in a manifest is refused, and the
+counted; so is a full /data, and so are deny rules that are not loaded or
+not the image's (a table without the loopback refusal), the package running
+once the image's table is back; a LAN name in a manifest is refused, and the
 same name the operator types is taken; a tree changed by hand is a start
 that fails for the package's own reason, and is counted. A listener opens
 only while the operator's grant is in the record, read at each start. The
@@ -2092,6 +2094,28 @@ def main():
               "a full /data: not ready, and not counted: %s", svc(tam))
         check(fx("disable", tam).get("ok") is True, "disabled again")
         subprocess.run(["umount", tdata], check=True)
+        # The deny rules not the image's: none loaded (a load that failed at boot), then a table that lets the pool
+        # reach the machine on loopback. Neither starts a package, and neither is counted; the image's table back,
+        # it runs.
+        with open(RULES) as f:
+            no_lo = "".join(l for l in f if 'oifname "lo"' not in l)
+        for what, load, words in (("no table", lambda: subprocess.run([NFT, "delete", "table", "inet", "ffx"], check=True),
+                                   "table inet ffx is not loaded"),
+                                  ("a table without the loopback refusal",
+                                   lambda: subprocess.run([NFT, "-f", "-"], input=no_lo, text=True, check=True),
+                                   "table inet ffx does not refuse the machine itself")):
+            load()
+            at = mark()
+            check(fx("enable", tam).get("ok") is True, "enabled with %s" % what)
+            held = wait_for(lambda: since(at, "%s: not started: the machine is not ready for it (%s" % (tam, words)), 20)
+            check(held and svc(tam).get("state") != "running" and not since(at, "%s: it did not start" % tam),
+                  "%s: not started, not counted, and the host says why: %s", what, svc(tam))
+            check(fx("disable", tam).get("ok") is True, "disabled again")
+        subprocess.run([NFT, "-f", RULES], check=True)
+        check(fx("enable", tam).get("ok") is True and wait_for(lambda: svc(tam).get("state") == "running", 40),
+              "the image's table loaded again: it runs: %s", svc(tam))
+        check(fx("disable", tam).get("ok") is True and wait_for(lambda: svc(tam).get("state") != "running", 10),
+              "disabled again")
         with open(os.path.join(root, "pkg", tam, "1.0.0", "bin", "run.sh"), "a") as f:
             f.write("# changed by hand\n")
         check(fx("enable", tam).get("ok") is True, "enabled again")
