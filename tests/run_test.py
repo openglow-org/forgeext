@@ -738,6 +738,12 @@ def main():
                               "--shutdown-grace", v], capture_output=True).returncode
         check((rc_ == 2) == refused, "--shutdown-grace %s -> exit %d (2 is the usage's)", v, rc_)
 
+    print("forgeext --help names every option run takes")
+    usage_ = subprocess.run([FORGEEXT, "--help"], capture_output=True, text=True).stderr
+    for opt in ("--conf", "--safe-file", "--forgectrl", "--cg-parent", "--run-dir", "--holds-dir", "--senders-dir",
+                "--api-dir", "--call-dir", "--landlock-fs-only", "--ticks", "--shutdown-grace"):
+        check(opt + " " in usage_ or opt + "]" in usage_, "--help names run's %s", opt)
+
     print("a package's data directory is root's and its group's, 0770, and kept data follows it to another account")
 
     def slot_of(id_):
