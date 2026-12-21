@@ -22,7 +22,7 @@ static const cap_def_t defs[] = {
     { "settings.own",   0, 0, 1, "keep its own settings" },
     { "camera.lid",     0, 0, 1, "take pictures with the lid camera" },
     { "camera.head",    0, 0, 1, "take pictures with the head camera, and light its measuring laser for one" },
-    { "motion.jog",     0, 0, 1, "jog the head, laser off, inside the jog bounds" },
+    { "motion.jog",     0, 0, 1, "jog the head, laser off, inside the jog bounds, and move the lens from an M-code it answers" },
     { "motion.offsets", 0, 1, 0, "change the work offsets" },
     { "motion.job",     0, 1, 1, "run a program as the machine's one sender" },
     { "hold",           0, 1, 1, "hold a running job until it clears the hold (a job that first fires under it is refused)" },

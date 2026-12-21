@@ -99,8 +99,13 @@ static int refuse(const char *why)
 /* One request to id's service on its call socket, answered as the
  * command's own: the service's status and the JSON it answered. what, when
  * it is not NULL, names the request in the host's log. */
+/* lens: -1 for a call that moves nothing. For an M-code's answer, whether
+ * its package holds motion.jog: an answer whose body carries "z" asks for
+ * the lens at that machine Z before the job goes on, and the answer names
+ * it as "lens_z" only for a package that does. forgectrl's relay moves
+ * nothing on an answer that is not a 2xx. */
 static int service_answer(const char *dir, const char *id, const char *method, const char *path, const char *json,
-                          int timeout_ms, const char *what)
+                          int timeout_ms, const char *what, int lens)
 {
     char err[300];
     int status = 0;
@@ -116,9 +121,17 @@ static int service_answer(const char *dir, const char *id, const char *method, c
     free(body);
     if (!ans)
         return refuse("its service's answer is not JSON");
+    json_t *z = lens >= 0 ? json_object_get(ans, "z") : NULL;
+    if (z && (!json_is_number(z) || !lens)) {
+        json_decref(ans);
+        return refuse(!lens ? "its answer asks for a lens move, which a package without motion.jog may not make"
+                            : "its answer's z is not a number");
+    }
     if (what)
-        fflog(LOG_INFO, "%s: %s answered %d", what, id, status);
+        fflog(LOG_INFO, "%s: %s answered %d%s", what, id, status, z ? ", with a lens move" : "");
     json_t *obj = json_object();
+    if (z)
+        json_object_set_new(obj, "lens_z", json_real(json_number_value(z)));
     json_object_set_new(obj, "id", json_string(id));
     json_object_set_new(obj, "status", json_integer(status));
     json_object_set_new(obj, "body", ans);
@@ -613,7 +626,7 @@ int main(int argc, char **argv)
             if (!out)
                 return refuse("out of memory");
         }
-        int rc = service_answer(dir, id, method, path, out, CALL_TIMEOUT_MS, NULL);
+        int rc = service_answer(dir, id, method, path, out, CALL_TIMEOUT_MS, NULL, -1);
         free(out);
         return rc;
     }
@@ -622,7 +635,8 @@ int main(int argc, char **argv)
          * controller that waits at it (forgectrl relays the two). The words
          * are P, Q, and R, each a number; the service is asked POST /mcode
          * with {"code": n, "words": {...}} on its call socket, and its answer
-         * comes back as for a call. */
+         * comes back as for a call, with "lens_z" when it asks for a lens
+         * move its package may make. */
         const char *num = argv[i++], *text = NULL;
         const char *dir = CALL_DIR_DEFAULT, *cg = CG_PARENT_DEFAULT;
         if (i < argc && strncmp(argv[i], "--", 2) != 0)
@@ -678,7 +692,8 @@ int main(int argc, char **argv)
             return refuse("out of memory");
         char what[16];
         snprintf(what, sizeof(what), "M%s", num);
-        int rc = service_answer(dir, who->id, "POST", "/mcode", out, MCODE_TIMEOUT_MS, what);
+        int rc = service_answer(dir, who->id, "POST", "/mcode", out, MCODE_TIMEOUT_MS, what,
+                                manifest_has_cap(&m, "motion.jog"));
         free(out);
         return rc;
     }
@@ -741,7 +756,7 @@ int main(int argc, char **argv)
             return refuse("out of memory");
         char path[32];
         snprintf(path, sizeof(path), state ? "/wizard" : "/wizard/%s", verb);
-        int rc = service_answer(dir, id, state ? "GET" : "POST", path, out, CALL_TIMEOUT_MS, NULL);
+        int rc = service_answer(dir, id, state ? "GET" : "POST", path, out, CALL_TIMEOUT_MS, NULL, -1);
         free(out);
         return rc;
     }

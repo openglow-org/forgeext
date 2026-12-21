@@ -66,6 +66,8 @@ def handle(method, path, body):
         w = body.get("words", {})
         if w.get("P") == 2:
             raise ffx.CallError(409, "the exhaust did not start")
+        if "R" in w:
+            return {"message": "focused", "z": "low" if w["R"] < 0 else w["R"]}
         return {"message": "M%d done with %s" % (body.get("code"), ",".join("%s=%s" % kv for kv in sorted(w.items())))}
     if method == "GET" and path == "/wizard":
         return dict(check, title="The exhaust check")
@@ -91,6 +93,8 @@ def handle(method, path, body):
         return {"method": method, "path": path, "body": body}
     if path == "/refuse":
         raise ffx.CallError(409, "not now")
+    if path == "/z":
+        return {"z": "x"}
     if path == "/big":
         return "x" * 70000
     if path == "/me":
@@ -293,6 +297,11 @@ def main():
     mc_files = {"bin/run.py": MC_SERVICE, "lib/ffx.py": os.path.join(SDK, "python", "ffx.py")}
     package("org.example.sdkmc", "python", "bin/run.py", mc_files, caps=["mcode:161", "job_time.run", "wizard"],
             grants=["job_time.run"])
+    # The same service with motion.jog, which may move the lens from its answer. It starts disabled: the
+    # host runs four services together, and this is the fifth.
+    package("org.example.sdkmz", "python", "bin/run.py", mc_files, caps=["mcode:162", "job_time.run", "motion.jog"],
+            grants=["job_time.run"])
+    check(fx("disable", "org.example.sdkmz").get("ok") is True, "the fifth package starts disabled")
 
     abi = int(subprocess.run([sys.executable, "-c", "import ctypes;print(ctypes.CDLL(None).syscall(444,None,0,1))"],
                              capture_output=True, text=True).stdout.strip() or 0)
@@ -378,6 +387,10 @@ def main():
         r = mc("161", '{"P": 2}')
         check(r.get("ok") is True and r.get("status") == 409 and (r.get("body") or {}).get("error") == "the exhaust did not start",
               "the service's refusal is its status and words: %s", r)
+        # An answer's "z" asks for a lens move, which a package without motion.jog may not make: the
+        # host refuses the answer, and the job is held.
+        r = mc("161", '{"R": 3.1}')
+        check(r.get("ok") is False and "motion.jog" in (r.get("error") or ""), "a lens move without motion.jog: %s", r)
         for args, words in ((("163",), "no package answers this M-code"),
                             (("159",), "one of M160 to M179"), (("180",), "one of M160 to M179"), (("16x",), "one of M160"),
                             (("0161",), "one of M160"), (("161", '{"X": 1}'), "words are P, Q, and R"),
@@ -428,6 +441,9 @@ def main():
         check(r.get("ok") is True and r.get("body", {}).get("body") == {}, "a POST without a body sends {}: %s", r)
         r = call(py, "GET", "/echo")
         check(r.get("ok") is True and r.get("body") == {"method": "GET", "path": "/echo", "body": {}}, "a GET: %s", r)
+        r = call(py, "GET", "/z")
+        check(r.get("ok") is True and r.get("body") == {"z": "x"} and "lens_z" not in r,
+              "a page's call is no M-code's answer: its z is its own: %s", r)
         r = call(py, "GET", "/refuse")
         check(r.get("ok") is True and r.get("status") == 409 and r.get("body") == {"error": "not now"},
               "the service's own refusal is its status and words: %s", r)
@@ -521,6 +537,17 @@ def main():
         check(fx("enable", py).get("ok") is True, "enabled again")
         r = wait_for(lambda: (lambda a: a.get("status") == 200 and a)(call(py, "GET", "/echo")), 60) or call(py, "GET", "/echo")
         check(r.get("ok") is True and r.get("status") == 200, "the same call answers again: %s", r)
+
+        print("an M-code's answer with a lens move (a package that holds motion.jog)")
+        mz = "org.example.sdkmz"
+        check(fx("disable", "org.example.sdkmc").get("ok") is True and fx("enable", mz).get("ok") is True,
+              "the package with motion.jog takes the other's place")
+        r = wait_for(lambda: (lambda a: a.get("status") == 200 and a)(mc("162", '{"R": 3.1}')), 60) or mc("162", '{"R": 3.1}')
+        check(r.get("ok") is True and r.get("id") == mz and r.get("lens_z") == 3.1, "its z is named as the lens move: %s", r)
+        r = mc("162", '{"P": 1}')
+        check(r.get("ok") is True and r.get("status") == 200 and "lens_z" not in r, "an answer with no z names none: %s", r)
+        r = mc("162", '{"R": -1}')
+        check(r.get("ok") is False and "not a number" in (r.get("error") or ""), "a z that is no number: %s", r)
 
         print("a stopped one")
         daemon.send_signal(signal.SIGTERM)
