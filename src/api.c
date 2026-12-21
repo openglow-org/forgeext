@@ -177,11 +177,13 @@ int api_events_answer(evfeed_t *feed, unsigned long since, char *body, size_t bl
                                           "connected", feed ? evfeed_connected(feed) : 0, "events", list));
 }
 
-/* {"camera": "lid"|"head", "resolution": "full"|"half", "quality": n, "lamp": n}:
- * those four keys, the camera required, and no other. The lamp is the
- * camera's own light for this one frame (the machine puts its level back
- * after it): a head-camera picture of light wood wants little of it and a
- * dark material a lot. */
+/* {"camera": "lid"|"head", "resolution": "full"|"half", "quality": n, "lamp": n,
+ * "measure": true|false}: those five keys, the camera required, and no
+ * other. The lamp is the camera's own light for this one frame (the
+ * machine puts its level back after it): a head-camera picture of light
+ * wood wants little of it and a dark material a lot. measure is the head
+ * camera's alone: the machine lights the head's measuring laser for the
+ * frame and puts it out after it. */
 static int shot_from(const httpreq_t *req, api_shot_t *out, const char **why)
 {
     json_error_t je;
@@ -212,9 +214,11 @@ static int shot_from(const httpreq_t *req, api_shot_t *out, const char **why)
         } else if (strcmp(key, "lamp") == 0 && json_is_integer(v)
                    && json_integer_value(v) >= 0 && json_integer_value(v) <= 1023) {
             out->lamp = (int)json_integer_value(v);
+        } else if (strcmp(key, "measure") == 0 && json_is_boolean(v)) {
+            out->measure = json_is_true(v);
         } else {
             *why = "the body holds camera (lid or head), resolution (full or half), quality "
-                   "(1 to 100), and lamp (0 to 1023), and nothing else";
+                   "(1 to 100), lamp (0 to 1023), and measure (true or false), and nothing else";
             bad = 1;
             break;
         }
@@ -224,6 +228,10 @@ static int shot_from(const httpreq_t *req, api_shot_t *out, const char **why)
         return -1;
     if (!out->cam[0]) {
         *why = "camera is lid or head";
+        return -1;
+    }
+    if (out->measure && strcmp(out->cam, "head") != 0) {
+        *why = "measure is the head camera's";
         return -1;
     }
     return 0;
@@ -655,7 +663,7 @@ static void *camera_thread(void *arg)
         unsigned char *jpeg = NULL;
         size_t len = 0;
         char ctype[64] = "", body[1024];
-        int status = fn ? fn(ctx, shot.cam, shot.full, shot.quality, shot.lamp, &jpeg, &len, ctype, sizeof(ctype),
+        int status = fn ? fn(ctx, shot.cam, shot.full, shot.quality, shot.lamp, shot.measure, &jpeg, &len, ctype, sizeof(ctype),
                              body, sizeof(body))
                         : 502;
         if (!fn)

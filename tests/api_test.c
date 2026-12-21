@@ -46,10 +46,10 @@ static int set_calls;
 static char set_id[64], set_patch[256];
 static int set_status = 200;
 
-static int fake_camera(void *ctx, const char *cam, int full, int quality, int lamp, unsigned char **jpeg,
+static int fake_camera(void *ctx, const char *cam, int full, int quality, int lamp, int measure, unsigned char **jpeg,
                        size_t *len, char *ctype, size_t clen, char *out, size_t olen)
 {
-    (void)ctx; (void)cam; (void)full; (void)quality; (void)lamp; (void)jpeg; (void)len;
+    (void)ctx; (void)cam; (void)full; (void)quality; (void)lamp; (void)measure; (void)jpeg; (void)len;
     (void)ctype; (void)clen; (void)out; (void)olen;
     return 200;                                     /* the broker never calls it in this test */
 }
@@ -399,9 +399,9 @@ int main(void)
         snprintf(text, sizeof(text), "POST /v0/camera HTTP/1.1\r\nContent-Type: application/json\r\n"
                                      "Content-Length: %zu\r\n\r\n%s", strlen(want), want);
         rc = call(&looker, &hold, text);
-        CHECK(rc == API_SHOOT && shot.full == 1 && shot.quality == 80 && shot.lamp == -1,
-              "the whole frame at a quality it named, the lamp left alone: %d full %d q %d lamp %d", rc,
-              shot.full, shot.quality, shot.lamp);
+        CHECK(rc == API_SHOOT && shot.full == 1 && shot.quality == 80 && shot.lamp == -1 && shot.measure == 0,
+              "the whole frame at a quality it named, the lamp and the measuring laser left alone: %d full %d q %d "
+              "lamp %d measure %d", rc, shot.full, shot.quality, shot.lamp, shot.measure);
 
         /* The camera's lamp for this frame, at each end of its range. */
         static const struct { const char *json; int lamp; } lamps[] = {
@@ -438,6 +438,8 @@ int main(void)
             { "{\"camera\": \"lid\", \"lamp\": -1}", "a lamp below the range" },
             { "{\"camera\": \"lid\", \"lamp\": \"60\"}", "a lamp that is no number" },
             { "{\"camera\": \"lid\", \"lamp\": 6.5}", "a lamp that is no whole number" },
+            { "{\"camera\": \"lid\", \"measure\": true}", "the measuring laser for the lid camera" },
+            { "{\"camera\": \"head\", \"measure\": 1}", "a measure that is no true or false" },
             { "{\"camera\": \"lid\", \"flash\": 1}", "a key the form does not have" },
             { "{\"camera\": \"lid\", \"camera\": \"head\"}", "a key twice" },
             { "[\"lid\"]", "an array" },

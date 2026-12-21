@@ -131,10 +131,11 @@ def set_settings(**patch):
     return call("POST", "/v0/settings", patch)
 
 
-def camera(camera="lid", resolution=None, quality=None, lamp=None, timeout=40.0):
-    """camera.lid or camera.head: one frame, as JPEG bytes."""
+def camera(camera="lid", resolution=None, quality=None, lamp=None, measure=None, timeout=40.0):
+    """camera.lid or camera.head: one frame, as JPEG bytes. measure=True (the head camera's) lights the
+    measuring laser for the frame."""
     body = {"camera": camera}
-    for k, v in (("resolution", resolution), ("quality", quality), ("lamp", lamp)):
+    for k, v in (("resolution", resolution), ("quality", quality), ("lamp", lamp), ("measure", measure)):
         if v is not None:
             body[k] = v
     status, ctype, content = request("POST", "/v0/camera", body, timeout)

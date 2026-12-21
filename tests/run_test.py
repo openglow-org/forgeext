@@ -408,7 +408,7 @@ while not os.path.exists(os.path.join(d, "go")):
     time.sleep(0.05)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(os.environ["FFX_API"])
-body = b'{"camera": "lid", "resolution": "full"}'
+body = b'{"camera": "head", "resolution": "full", "measure": true}'
 s.sendall(b"POST /v0/camera HTTP/1.1\r\nHost: forgeext\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
           % len(body) + body)
 open(os.path.join(d, "asked"), "w").close()     # another package asks for a frame from here on
@@ -460,7 +460,7 @@ TOKEN = "0123456789abcdef0123456789abcdef"
 failures = []
 # slow: seconds the stand-in waits before it answers a GET (a slow forgectrl); sender_at: when each claim came.
 facts = {"armed": False, "controller": "running", "motion": "unverified", "mode": "grbl", "diag": False, "updating": False,
-         "down": False, "sender": [], "sender_at": [], "asks": [], "aborts": [], "on_mode": None, "slow": 0}
+         "down": False, "sender": [], "sender_at": [], "asks": [], "aborts": [], "on_mode": None, "slow": 0, "shots": []}
 streams = []                                    # each /events stream the stand-in holds: the events it has yet to write
 streams_mu = threading.Lock()
 asked_mode = []                                 # when each GET /mode came (time.monotonic()): one a turn
@@ -500,6 +500,7 @@ class Forgectrl(http.server.BaseHTTPRequestHandler):
         if facts["slow"]:
             time.sleep(facts["slow"])
         if self.path.startswith("/cam/snapshot?") and not facts["down"]:
+            facts["shots"].append(self.path)
             frame = b"\xff\xd8" + bytes(4 << 20)        # a 4 MiB "frame": far more than a socket's buffer
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
@@ -1337,7 +1338,7 @@ def main():
         # Another package's capture meanwhile (jobtime's) is refused, the host taking one at a time, for no longer
         # than the bound.
         shid, sh2 = "org.example.shot", "org.example.jobtime"
-        package(shid, "python", SHOT, caps=["camera.lid", "hold"], grants=["hold"])
+        package(shid, "python", SHOT, caps=["camera.head", "hold"], grants=["hold"])
         check(wait_for(lambda: svc(shid).get("state") == "running" and svc(sh2).get("state") == "running", 40),
               "they run: %s %s", svc(shid), svc(sh2))
         open(os.path.join(root, "data", shid, "go"), "w").close()
@@ -1353,6 +1354,8 @@ def main():
         check(shot.get("code") == 200 and shot.get("took", 99) < 0.15,
               "a hold raised while the package's own frame waits unread on its socket was answered in %.2f s: %s",
               shot.get("took", 99), shot)
+        check(any("cam=head" in p and "measure=1" in p for p in facts["shots"]),
+              "the machine was asked for the head frame under the measuring laser: %s", facts["shots"])
         shots = {}
 
         def shots_in():

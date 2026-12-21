@@ -1064,7 +1064,7 @@ static void senders_turn(run_t *r, const super_t *sv, const super_inputs_t *in)
  * always asked for as a background capture: a package is never the
  * person standing at the machine, so the machine refuses it while a job
  * is armed. Runs on the broker's camera thread. */
-static int camera_call(void *ctx, const char *cam, int full, int quality, int lamp,
+static int camera_call(void *ctx, const char *cam, int full, int quality, int lamp, int measure,
                        unsigned char **jpeg, size_t *len, char *ctype, size_t clen,
                        char *out, size_t olen)
 {
@@ -1075,7 +1075,9 @@ static int camera_call(void *ctx, const char *cam, int full, int quality, int la
     if (quality > 0 && n > 0 && (size_t)n < sizeof(path))
         n += snprintf(path + n, sizeof(path) - (size_t)n, "&q=%d", quality);
     if (lamp >= 0 && n > 0 && (size_t)n < sizeof(path))
-        snprintf(path + n, sizeof(path) - (size_t)n, "&lamp=%d", lamp);
+        n += snprintf(path + n, sizeof(path) - (size_t)n, "&lamp=%d", lamp);
+    if (measure && n > 0 && (size_t)n < sizeof(path))
+        snprintf(path + n, sizeof(path) - (size_t)n, "&measure=1");
 
     int rc = machine_get_blob(&cfg->machine, path, jpeg, len, ctype, clen);
     if (rc == 0 && *len > 2 && (*jpeg)[0] == 0xff && (*jpeg)[1] == 0xd8)
@@ -1088,8 +1090,8 @@ static int camera_call(void *ctx, const char *cam, int full, int quality, int la
         snprintf(out, olen, "{\"error\":\"the machine's answer was not a frame\"}");
         return 502;
     }
-    /* The machine's own refusal, in its own words: the lid is open, or
-     * a job is armed. It answers a refusal as plain text on this
+    /* The machine's own refusal, in its own words: the lid is open, a
+     * job is armed, or the measuring laser is not free. It answers a refusal as plain text on this
      * route and as JSON on others, so both are read and whichever it
      * sent is what the package is told. */
     int status = rc < -1 ? -rc : 502;
