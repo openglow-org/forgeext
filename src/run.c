@@ -1062,9 +1062,8 @@ static void senders_turn(run_t *r, const super_t *sv, const super_inputs_t *in)
 
 /* One frame for a package, from forgectrl's own camera route. It is
  * always asked for as a background capture: a package is never the
- * person standing at the machine, so it yields to an operator who is
- * watching rather than stuttering their stream. Runs on the broker's
- * camera thread. */
+ * person standing at the machine, so the machine refuses it while a job
+ * is armed. Runs on the broker's camera thread. */
 static int camera_call(void *ctx, const char *cam, int full, int quality, int lamp,
                        unsigned char **jpeg, size_t *len, char *ctype, size_t clen,
                        char *out, size_t olen)
@@ -1090,7 +1089,7 @@ static int camera_call(void *ctx, const char *cam, int full, int quality, int la
         return 502;
     }
     /* The machine's own refusal, in its own words: the lid is open, or
-     * somebody is watching. It answers a refusal as plain text on this
+     * a job is armed. It answers a refusal as plain text on this
      * route and as JSON on others, so both are read and whichever it
      * sent is what the package is told. */
     int status = rc < -1 ? -rc : 502;

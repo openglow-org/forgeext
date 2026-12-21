@@ -66,8 +66,8 @@
  * so it is neither answered from the JSON buffer nor waited for on this
  * thread: the request is parked as an events poll is, one capture runs at
  * a time on a thread of its own, and the bytes go out when it is done. A
- * package's capture is always a background one, so it yields to an
- * operator who is watching a camera rather than stuttering their stream.
+ * package's capture is always a background one, so the machine refuses
+ * it while a job is armed.
  *
  * The events call is a poll and not a stream: it says the sequence number
  * it has and is answered with what came after it, waiting up to `wait`
